@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
 
 // Pořadí odpovídá classify.LEVELS (index v poli sizes).
 const LEVELS = [
-  ['system', 'Systém', 'Nemazat. Bez těchto souborů Windows nemusí fungovat.'],
+  ['system', 'Systém', 'Nemazat. Bez těchto souborů systém nemusí fungovat.'],
   ['app', 'Programy', 'Nemazat ručně. Místo uvolníte odinstalováním programu.'],
   ['personal', 'Osobní data', 'Důležité. Mažte jen to, co opravdu nechcete, nebo máte zálohované.'],
   ['other', 'Neurčeno', 'Aplikace nepozná, k čemu slouží. Před smazáním ověřte.'],
@@ -26,7 +26,8 @@ let viewToken = 0;  // odpověď pro už opuštěný pohled se zahodí
 
 // ------------------------------------------------------------------ volání Pythonu
 
-const DESKTOP = location.hostname === 'hddscan-app.example';
+const DESKTOP = location.hostname === 'hddscan-app.example' || location.href === 'about:blank';
+const isMac = () => state.info?.platform === 'darwin';
 const bridgeReady = new Promise(resolve => {
   if (window.pywebview?.api?.request) resolve();
   else window.addEventListener('pywebviewready', () => resolve(), { once: true });
@@ -60,10 +61,10 @@ const guarded = fn => async (...a) => { try { await fn(...a); } catch (e) { toas
 // ------------------------------------------------------------------ formátování
 
 const num = (n, d = 0) => n.toLocaleString('cs-CZ', { minimumFractionDigits: d, maximumFractionDigits: d });
-function fmtSize(n) {  // jednotky jako v Průzkumníku (1 kB = 1024 B)
+function fmtSize(n) {
   const units = ['B', 'kB', 'MB', 'GB', 'TB'];
   let i = 0;
-  while (n >= 1000 && i < units.length - 1) { n /= 1024; i++; }
+  while (n >= 1000 && i < units.length - 1) { n /= isMac() ? 1000 : 1024; i++; }
   return num(n, i > 1 && n < 100 ? 1 : 0) + ' ' + units[i];
 }
 const fmtDate = ts => (ts > 0 ? new Date(ts * 1000).toLocaleDateString('cs-CZ') : '');
@@ -94,7 +95,7 @@ async function loadInfo() {
 function renderDrives() {
   $('#drives').innerHTML = state.info.drives.map(d => `
     <button class="drive${state.scan?.path === d.path ? ' active' : ''}" data-path="${esc(d.path)}" title="Skenovat ${esc(d.path)}">
-      <b>${esc(d.label || 'Místní disk')} (${esc(d.path.slice(0, 2))})</b>
+      <b>${esc(d.label || 'Místní disk')}${isMac() ? '' : ` (${esc(d.path.slice(0, 2))})`}</b>
       <span class="meter"><i style="width:${(d.total - d.free) / d.total * 100}%"></i></span>
       <small>Volné: ${fmtSize(d.free)} z ${fmtSize(d.total)}</small>
     </button>`).join('');
@@ -191,12 +192,15 @@ function renderProgress(s) {
 function renderSummary() {
   const s = state.scan, r = s.root, missing = s.used - r.size;
   let gap = '';
-  if (missing > 1 << 30) {
+  if (isMac()) {
+    if (s.errors) gap = `<p>Nepřístupné složky (${num(s.errors)}) nejsou započítané. Oprávnění můžete upravit v Nastavení systému → Soukromí a zabezpečení → Úplný přístup k disku.</p>`;
+    if (Math.abs(missing) > 1 << 30 && s.used) gap += '<p>Součet se může lišit od obsazeného místa kvůli snímkům APFS, sdíleným blokům a systémovým datům.</p>';
+  } else if (missing > 1 << 30) {
     gap = `<p>${fmtSize(missing)} obsazeného místa není ve složkách vidět: body obnovení, vnitřní data disku`
       + (s.errors ? ` a složky bez přístupu (${num(s.errors)}).` : '.')
       + (state.info.admin ? '' : ' Část z nich se ukáže, když aplikaci spustíte jako správce.') + '</p>';
   } else if (s.errors) gap = `<p>Složek bez přístupu: ${num(s.errors)}. Jejich obsah není započítaný.</p>`;
-  $('#summary').innerHTML = `<div class="line"><h1>${esc(s.path)}&ensp;${fmtSize(r.size)}</h1>
+  $('#summary').innerHTML = `<div class="line"><h1><span class="ellipsis" title="${esc(s.path)}">${esc(s.path)}</span>&ensp;${fmtSize(r.size)}</h1>
     <span class="muted">${num(r.files)} souborů, ${num(r.dirs)} složek</span><span class="spacer"></span>
     <button class="btn" id="rescanBtn">Skenovat znovu</button></div>${stack(r.sizes, 1)}${gap}`;
   $('#rescanBtn').onclick = () => startScan(s.path);
@@ -243,7 +247,8 @@ function rowEl(it, largest) {
     <span class="pct">${fmtPct(share)}</span><span class="size">${fmtSize(it.size)}</span><span class="date">${fmtDate(it.mtime)}</span>`;
   return el;
 }
-const parentPath = p => p.slice(0, p.lastIndexOf('\\')).replace(/^([A-Za-z]:)$/, '$1\\');
+const parentPath = p => isMac() ? p.slice(0, p.lastIndexOf('/')) || '/'
+  : p.slice(0, p.lastIndexOf('\\')).replace(/^([A-Za-z]:)$/, '$1\\');
 
 // ------------------------------------------------------------------ mapa bloků
 
@@ -301,9 +306,13 @@ function openSmall(rest) {
 }
 
 function renderCrumbs() {
-  const root = state.scan.path, inside = state.path.slice(root.length).split('\\').filter(Boolean);
+  const sep = isMac() ? '/' : '\\';
+  const root = state.scan.path, inside = state.path.slice(root.length).split(sep).filter(Boolean);
   const crumbs = [[root, root]];
-  for (const part of inside) crumbs.push([part, crumbs.at(-1)[1].replace(/\\$/, '') + '\\' + part]);
+  for (const part of inside) {
+    const parent = crumbs.at(-1)[1];
+    crumbs.push([part, parent + (parent.endsWith(sep) ? '' : sep) + part]);
+  }
   if (mapData.small) crumbs.push(['menší položky', null]);
   const up = crumbs.at(-2)?.[1];
   $('#crumbs').innerHTML = `<button class="up" ${up ? `data-path="${esc(up)}"` : 'disabled'}>↑ O úroveň výš</button>`
@@ -465,10 +474,14 @@ function renderDetail(it) {
     <p id="links" hidden></p>
     ${mix ? `<b>Co je uvnitř</b><dl>${mix}</dl>` : ''}
     <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>
-    <button class="btn primary wide" id="revealBtn">Ukázat v Průzkumníku</button>
+    <button class="btn primary wide" id="revealBtn">${isMac() ? 'Zobrazit ve Finderu' : 'Ukázat v Průzkumníku'}</button>
     <button class="btn wide" id="copyBtn">Kopírovat cestu</button>`;
   $('#revealBtn').onclick = guarded(() => api('/api/reveal', { path: it.path }));
-  $('#copyBtn').onclick = guarded(async () => { await navigator.clipboard.writeText(it.path); toast('Cesta je zkopírovaná.'); });
+  $('#copyBtn').onclick = guarded(async () => {
+    if (DESKTOP && isMac()) await window.pywebview.api.copy_path(it.path);
+    else await navigator.clipboard.writeText(it.path);
+    toast('Cesta je zkopírovaná.');
+  });
   $('#detail').hidden = false;
   if (!isDir) showLinks(it.path);
 }

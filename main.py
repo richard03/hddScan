@@ -1,14 +1,12 @@
-"""HDD Scan – desktopová aplikace v nativním okně (Edge WebView2).
+"""HDD Scan – desktopová aplikace v nativním okně (Edge WebView2 nebo WKWebView).
 
-Neběží žádný síťový server: stránka se načítá ze složky static přes virtuální doménu WebView2
-(https://hddscan-app.example/) a rozhraní volá Python přes most pywebview (Api.request)."""
+Stránka se načítá ze složky static a volá Python přes most pywebview bez síťového serveru."""
 
 import ctypes
 import json
 import os
 import sys
 import webbrowser
-from ctypes import wintypes
 from pathlib import Path
 
 
@@ -23,7 +21,9 @@ def unblock_bundled_dlls():
             pass
 
 
-unblock_bundled_dlls()
+if sys.platform == "win32":
+    from ctypes import wintypes
+    unblock_bundled_dlls()
 
 import webview  # noqa: E402  (až po odblokování knihoven)
 
@@ -32,8 +32,9 @@ import app as server_app  # noqa: E402
 APP_NAME = "HDD Scan"
 APP_HOST = "hddscan-app.example"  # virtuální doména (.example nikdy neexistuje na internetu)
 APP_PREFIX = f"https://{APP_HOST}/"
-DATA_DIR = Path(os.environ.get("HDDSCAN_DATA") or Path(os.environ["APPDATA"]) / "HddScan")
-WINDOW_FILE = DATA_DIR / "window.json"
+if sys.platform == "win32":
+    DATA_DIR = Path(os.environ.get("HDDSCAN_DATA") or Path(os.environ["APPDATA"]) / "HddScan")
+    WINDOW_FILE = DATA_DIR / "window.json"
 WEBVIEW2_CLIENT = r"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 WEBVIEW2_DOWNLOAD = "https://developer.microsoft.com/microsoft-edge/webview2/"
 _mutex = None  # drží se po celou dobu běhu procesu
@@ -159,7 +160,55 @@ def save_window(window):
         print("Polohu okna nelze uložit:", e)
 
 
+class MacApi(Api):
+    def copy_path(self, path):
+        from AppKit import NSPasteboard, NSPasteboardTypeString
+        path = server_app.inside_scan(path)
+        pasteboard = NSPasteboard.generalPasteboard()
+        pasteboard.clearContents()
+        if not pasteboard.setString_forType_(path, NSPasteboardTypeString):
+            raise RuntimeError("Cestu se nepodařilo zkopírovat.")
+
+
+def mac_page():
+    """WKWebView načte vše z paměti. pywebview potřebuje eval pro volání mostu."""
+    import secrets
+
+    static = Path(resource("static"))
+    nonce = secrets.token_hex(16)
+    html = (static / "index.html").read_text("utf-8")
+    css = (static / "style.css").read_text("utf-8")
+    js = (static / "app.js").read_text("utf-8")
+    policy = f"default-src 'none'; script-src 'nonce-{nonce}' 'unsafe-eval'"
+    return (html.replace("default-src 'self'; script-src 'self'", policy)
+            .replace('<link rel="stylesheet" href="style.css">', f"<style>{css}</style>")
+            .replace('<script src="app.js"></script>', f'<script nonce="{nonce}">{js}</script>'))
+
+
+def mac_main():
+    from webview.platforms.cocoa import BrowserView
+    from WebKit import WKNavigationActionPolicyAllow, WKNavigationActionPolicyCancel
+
+    class HddScanDelegate(BrowserView.BrowserDelegate):
+        # Most do Pythonu smí dostat jen přibalená stránka.
+        def webView_decidePolicyForNavigationAction_decisionHandler_(self, view, action, handler):
+            target = action.targetFrame()
+            allowed = target and target.isMainFrame() and str(action.request().URL().absoluteString()) == "about:blank"
+            handler(WKNavigationActionPolicyAllow if allowed else WKNavigationActionPolicyCancel)
+
+    BrowserView.BrowserDelegate = HddScanDelegate
+    api = MacApi()
+    webview.settings["ALLOW_FILE_URLS"] = False
+    window = webview.create_window(APP_NAME, html=mac_page(), js_api=api, width=1400, height=880,
+                                   min_size=(960, 600), text_select=True)
+    api._window = window
+    window.events.before_show += lambda: window.native.setFrameAutosaveName_("HddScanMain")
+    webview.start()
+
+
 def main():
+    if sys.platform == "darwin":
+        return mac_main()
     if not acquire_single_instance():
         activate_existing()
         return

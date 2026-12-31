@@ -3,6 +3,7 @@ přes most pywebview uvnitř procesu. Jako skutečný server na 127.0.0.1 běž�
 
 import os
 import subprocess
+import sys
 import threading
 from urllib.parse import urlparse
 
@@ -10,7 +11,7 @@ from flask import Flask, abort, jsonify, redirect, request
 
 import classify
 import scanner
-import winfs
+from filesystem import fs
 from version import VERSION
 
 HOST = "127.0.0.1"
@@ -58,9 +59,13 @@ def visible_scan():
 
 def inside_scan(path):
     """Normalizovaná cesta, která leží v naposledy skenované složce."""
+    scan = visible_scan()
+    if not os.path.isabs(path) or "\0" in path or (sys.platform == "win32" and '"' in path):
+        abort(400, "Neplatná cesta.")
     path = os.path.normpath(path)
-    base = visible_scan().path.rstrip("\\").lower() + "\\"
-    if '"' in path or not (path.lower().rstrip("\\") + "\\").startswith(base):
+    if os.path.normcase(path) != os.path.normcase(scan.path) and scan.find(os.path.dirname(path)) is None:
+        abort(400, "Položka není ve výsledku skenování.")
+    if sys.platform == "darwin" and os.path.commonpath([scan.path, os.path.realpath(path)]) != scan.path:
         abort(400, "Položka není ve výsledku skenování.")
     return path
 
@@ -89,7 +94,8 @@ def index():  # jen vývojový server – desktop načítá static/index.html p�
 
 @app.get("/api/info")
 def info():
-    return jsonify(version=VERSION, admin=winfs.is_admin(), drives=winfs.drives())
+    return jsonify(version=VERSION, platform=sys.platform, admin=sys.platform == "win32" and fs.is_admin(),
+                   drives=fs.drives())
 
 
 @app.post("/api/scan")
@@ -128,7 +134,7 @@ def children():
 @app.get("/api/links")
 def links():
     """Kolik názvů (pevných odkazů) má soubor – zjišťuje se až pro vybranou položku."""
-    return jsonify(links=winfs.link_count(inside_scan(request.args.get("path", ""))))
+    return jsonify(links=fs.link_count(inside_scan(request.args.get("path", ""))))
 
 
 @app.get("/api/top-files")
@@ -143,10 +149,13 @@ def cleanup():
 
 @app.post("/api/reveal")
 def reveal():
-    """Ukáže položku v Průzkumníku – jen uvnitř naposledy proskenované složky. Soubor se neotevírá."""
+    """Vybere položku ve správci souborů. Soubor se neotevírá."""
     path = inside_scan(body_path())
-    if not os.path.lexists(winfs.long_path(path)):
+    if not os.path.lexists(fs.long_path(path) if sys.platform == "win32" else path):
         abort(404, "Položka už na disku není. Spusťte skenování znovu.")
-    explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
-    subprocess.Popen(f'"{explorer}" /select,"{path}"')
+    if sys.platform == "darwin":
+        subprocess.Popen(["/usr/bin/open", "-R", path])
+    else:
+        explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+        subprocess.Popen(f'"{explorer}" /select,"{path}"')
     return jsonify(ok=True)

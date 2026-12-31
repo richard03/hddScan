@@ -17,7 +17,7 @@ class State(NamedTuple):
 
 
 ROOT = State(OTHER, "root", "Kořen disku.")
-UNKNOWN = "Složka mimo obvyklá umístění Windows. Důležitost posuďte podle obsahu."
+UNKNOWN = "Důležitost složky posuďte podle obsahu."
 
 _WINDOWS = State(SYSTEM, "windows", "Součást Windows. Ručně nemažte, systém by přestal fungovat.")
 _PROGRAMS = State(APP, "programs", "Nainstalovaný program. Odebírejte ho v Nastavení → Aplikace, ne mazáním složky.")
@@ -42,6 +42,23 @@ _PROGRAMDATA = State(APP, "appdata", "Společná data nainstalovaných programů
 _DOTDIR = State(APP, "appdata", "Nastavení a data nástroje v profilu uživatele.")
 _SECRETS = State(PERSONAL, "keep", "Klíče a přihlašovací údaje. Smazáním můžete ztratit přístup ke službám.")
 _VCS = State(PERSONAL, "keep", "Historie verzí projektu. Smazáním ztratíte neodeslané změny.")
+
+MAC_ROOT = State(OTHER, "mac_root", "Startovací disk Macu.")
+MAC_VOLUME = State(OTHER, "mac_volume", "Připojený svazek.")
+_MAC_SYSTEM = State(SYSTEM, "system", "Součást macOS. Ručně nemažte.")
+_MAC_APPS = State(APP, "programs", "Aplikace pro macOS. K odebrání použijte postup doporučený výrobcem.")
+_MAC_LIBRARY = State(APP, "mac_library", "Knihovna s daty a nastavením aplikací. Ručně nemažte.")
+_MAC_PROFILE = State(PERSONAL, "mac_profile", "Domovská složka uživatele.")
+_MAC_VOLUME_DIRS = {
+    ".trashes": _BIN, ".spotlight-v100": _MAC_SYSTEM, ".fseventsd": _MAC_SYSTEM,
+    "backups.backupdb": State(SYSTEM, "system", "Zálohy Time Machine. Ručně nemažte."),
+}
+_MAC_ROOT_DIRS = {
+    **_MAC_VOLUME_DIRS,
+    **dict.fromkeys(("system", "usr", "bin", "sbin", "cores", "dev", "opt", ".vol"), _MAC_SYSTEM),
+    "applications": _MAC_APPS, "library": _MAC_LIBRARY, "users": _USERS._replace(zone="mac_users"),
+    "private": _MAC_SYSTEM._replace(zone="mac_private"), "tmp": _TEMP,
+}
 
 ROOT_DIRS = {
     "windows": _WINDOWS, "program files": _PROGRAMS, "program files (x86)": _PROGRAMS, "programdata": _PROGRAMDATA,
@@ -72,7 +89,7 @@ REGEN_DIRS = {"node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_ca
               ".parcel-cache", ".next", ".nuxt", ".turbo"}
 VCS_DIRS = {".git", ".hg", ".svn"}
 
-_FREE_ZONES = {"root", "none", "personal", "profile"}  # tady o důležitosti souboru rozhoduje i přípona
+_FREE_ZONES = {"root", "none", "personal", "profile", "mac_root", "mac_volume", "mac_profile"}
 
 
 def step(state: State, name: str) -> State:
@@ -81,7 +98,22 @@ def step(state: State, name: str) -> State:
     zone = state.zone
     if zone in ("temp", "system", "programs", "keep"):  # platí pro všechno uvnitř
         return state
-    if zone == "root":
+    if zone in ("mac_root", "mac_volume"):
+        dirs = _MAC_ROOT_DIRS if zone == "mac_root" else _MAC_VOLUME_DIRS
+        if n in dirs:
+            return dirs[n]
+        state = State(OTHER, "none", UNKNOWN)
+    elif zone == "mac_private":
+        return _TEMP if n == "tmp" else _MAC_SYSTEM
+    elif zone == "mac_users":
+        return _MAC_PROFILE
+    elif zone == "mac_library":
+        if n == "caches":
+            return _CACHE
+        if n in ("mobile documents", "cloudstorage", "mail", "messages", "keychains", "calendars"):
+            return _PERSONAL._replace(zone="keep")
+        return _PROGRAMDATA
+    elif zone == "root":
         hit = ROOT_DIRS.get(n)
         if hit:
             return hit
@@ -92,7 +124,14 @@ def step(state: State, name: str) -> State:
         return _PKG if n == "download" else state
     elif zone == "users":
         return _PROFILE
-    elif zone == "profile":
+    elif zone in ("profile", "mac_profile"):
+        if zone == "mac_profile":
+            if n == "library":
+                return _MAC_LIBRARY
+            if n == "applications":
+                return _MAC_APPS
+            if n == ".trash":
+                return _BIN
         hit = PROFILE_DIRS.get(n)
         if hit:
             return hit
@@ -107,6 +146,10 @@ def step(state: State, name: str) -> State:
         if n in DUMP_DIRS:
             return _DUMPS
         return state
+    if n.endswith(".app"):
+        return _MAC_APPS
+    if n.endswith((".photoslibrary", ".photolibrary", ".musiclibrary")):
+        return _PERSONAL._replace(zone="keep")
     if n in VCS_DIRS:
         return _VCS
     if n in REGEN_DIRS:
@@ -131,21 +174,21 @@ _R_BIN = "Spustitelný soubor nebo knihovna programu."
 _R_VM = "Disk virtuálního počítače. Obsahuje celý systém včetně dat."
 
 FREE_EXT = {
-    **_table(REVIEW, _R_INSTALL, "iso img msi msix msixbundle appx appxbundle cab dmg"),
+    **_table(REVIEW, _R_INSTALL, "iso img msi msix msixbundle appx appxbundle cab dmg pkg mpkg"),
     **_table(REVIEW, _R_ARCHIVE, "zip 7z rar tar gz tgz bz2 xz zst"),
     **_table(REVIEW, _R_BACKUP, "bak old orig"),
     **_table(REVIEW, "Záznam o běhu programu. Starší záznamy obvykle nejsou potřeba.", "log etl"),
     **_table(TEMP, _R_TMP, "tmp temp crdownload part partial"),
     **_table(TEMP, _R_DUMP, "dmp mdmp hprof"),
     **_table(PERSONAL, _R_DOC,
-             "doc docx docm odt rtf txt md pdf xls xlsx xlsm ods csv ppt pptx odp epub pst ost eml msg kdbx "
+             "doc docx docm odt rtf txt md pdf xls xlsx xlsm ods csv ppt pptx odp epub pst ost eml msg kdbx pages numbers key "
              "jpg jpeg png gif webp heic tif tiff bmp svg raw cr2 cr3 nef arw dng orf rw2 psd psb ai indd xcf fig pen "
              "mp4 mov mkv avi wmv m4v mts webm mp3 wav flac m4a aac ogg wma aiff prproj aep blend dwg dxf skp stl"),
     **_table(PERSONAL, _R_CODE,
              "py js ts jsx tsx mjs html css scss java kt cs c cpp h hpp rs go rb php sql sh ps1 bat ipynb json yaml yml "
-             "toml xml db sqlite sqlite3"),
+             "toml xml db sqlite sqlite3 swift"),
     **_table(PERSONAL, _R_VM, "vhd vhdx vmdk vdi qcow2"),
-    **_table(APP, _R_BIN, "exe dll sys pyd so lib"),
+    **_table(APP, _R_BIN, "exe dll sys pyd so lib dylib"),
 }
 ROOT_FILES = {
     "pagefile.sys": (SYSTEM, "Stránkovací soubor (virtuální paměť). Velikost se mění v nastavení systému."),
@@ -188,9 +231,9 @@ def file_level(state: State, name: str) -> tuple:
     return state.level, state.reason
 
 
-def state_for(parts) -> State:
+def state_for(parts, root=ROOT) -> State:
     """Stav složky podle částí cesty pod kořenem disku."""
-    state = ROOT
+    state = root
     for p in parts:
         state = step(state, p)
     return state

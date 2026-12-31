@@ -7,11 +7,12 @@ import collections
 import heapq
 import itertools
 import os
+import sys
 import threading
 import time
 
 import classify
-import winfs
+from filesystem import fs
 
 TOP_FILES = 500
 WORKERS = 6
@@ -57,6 +58,15 @@ class Node:
 
 
 def split_path(path: str):
+    if sys.platform == "darwin":
+        path = os.path.abspath(path)
+        parts = []
+        while not os.path.ismount(path):
+            if os.path.dirname(path) == path:
+                break
+            path, name = os.path.split(path)
+            parts.append(name)
+        return path, parts[::-1]
     drive, rest = os.path.splitdrive(path)
     return drive + "\\", [p for p in rest.split("\\") if p]
 
@@ -65,12 +75,15 @@ class Scan:
     """Jeden průchod disku nebo složky. Součty složek rostou už během něj, úplné jsou po status == "done"."""
 
     def __init__(self, path: str):
-        self.path = os.path.abspath(path)
+        self.path = os.path.realpath(path) if sys.platform == "darwin" else os.path.abspath(path)
         drive, parts = split_path(self.path)
-        self.root = Node(self.path, None, classify.state_for(parts))
+        root = classify.ROOT
+        if sys.platform == "darwin":
+            root = classify.MAC_ROOT if drive == "/" else classify.MAC_VOLUME
+        self.root = Node(self.path, None, classify.state_for(parts, root))
         self.whole_drive = not parts
-        usage = winfs.disk_usage(drive)
-        self.used = usage[0] - usage[1] if usage and self.whole_drive else 0
+        usage = fs.disk_usage(drive) if self.whole_drive else None
+        self.used = usage[0] - usage[1] if usage else 0
         self.status = "running"
         self.message = ""
         self.files = self.dirs = self.bytes = self.errors = 0
@@ -144,7 +157,7 @@ class Scan:
     def _read(self, node):
         path = node.path
         try:
-            entries = winfs.list_dir(path)
+            entries = fs.list_dir(path)
         except OSError:
             node.error = True
             with self._cond:
@@ -166,14 +179,15 @@ class Scan:
             if not alloc:
                 continue
             if e.file_id:
-                if e.file_id in seen:
-                    continue
-                seen.add(e.file_id)
+                with self._cond:
+                    if e.file_id in seen:
+                        continue
+                    seen.add(e.file_id)
             level = classify.file_level(state, e.name)[0]
             sizes[level] += alloc
             total += alloc
             if alloc > threshold:
-                big.append((alloc, e.name, e.mtime, level))
+                big.append((alloc, e.name, e.size, e.mtime, level))
         with self._cond:
             node.children = children
             self._add(node, sizes, count, len(children), newest)
@@ -181,8 +195,8 @@ class Scan:
             self.dirs += 1
             self.bytes += total
             self.current = path
-            for alloc, name, mtime, level in big:
-                item = (alloc, next(self._tick), node, name, mtime, level)
+            for alloc, name, size, mtime, level in big:
+                item = (alloc, next(self._tick), node, name, size, mtime, level)
                 if len(self._top) < TOP_FILES:
                     heapq.heappush(self._top, item)
                 elif alloc > self._top[0][0]:
@@ -215,15 +229,18 @@ class Scan:
 
     def find(self, path: str):
         """Složka stromu podle cesty, None = není ve výsledku."""
-        path = os.path.abspath(path)
-        if path.lower() == self.path.lower():
+        if not os.path.isabs(path):
+            return None
+        path = os.path.normcase(os.path.abspath(path))
+        root = os.path.normcase(self.path)
+        if path == root:
             return self.root
-        base = self.path.rstrip("\\") + "\\"
-        if not path.lower().startswith(base.lower()):
+        base = os.path.join(root, "")
+        if not path.startswith(base):
             return None
         node = self.root
-        for part in path[len(base):].lower().split("\\"):
-            node = next((c for c in node.children if c.name.lower() == part), None)
+        for part in path[len(base):].split(os.sep):
+            node = next((c for c in node.children if os.path.normcase(c.name) == part), None)
             if node is None:
                 return None
         return node
@@ -246,7 +263,7 @@ class Scan:
         items = [(c.total if level is None else c.sizes[level], c) for c in node.children]
         error = node.error
         try:
-            for e in winfs.list_dir(node.path):
+            for e in fs.list_dir(node.path):
                 if e.is_dir:
                     continue
                 lv, reason = classify.file_level(node.state, e.name)
@@ -286,10 +303,10 @@ class Scan:
 
     def top_files(self, level=None):
         out = []
-        for alloc, _, node, name, mtime, lv in sorted(self._top, key=lambda i: i[:2], reverse=True):
+        for alloc, _, node, name, size, mtime, lv in sorted(self._top, key=lambda i: i[:2], reverse=True):
             if level is None or lv == level:
                 reason = classify.file_level(node.state, name)[1]
-                out.append(self._file_json(os.path.join(node.path, name), name, alloc, alloc, mtime, lv, reason))
+                out.append(self._file_json(os.path.join(node.path, name), name, size, alloc, mtime, lv, reason))
         return out
 
     def cleanup(self):

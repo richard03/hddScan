@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -14,12 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app as app_module  # noqa: E402
 import classify as c  # noqa: E402
 import scanner  # noqa: E402
-import winfs  # noqa: E402
+from filesystem import fs  # noqa: E402
 
 
-def level_of(path):
-    _, parts = scanner.split_path(path)
-    return c.file_level(c.state_for(parts[:-1]), parts[-1])[0]
+def level_of(path, root=c.ROOT):
+    parts = PureWindowsPath(path).parts[1:] if root == c.ROOT else path.strip("/").split("/")
+    return c.file_level(c.state_for(parts[:-1], root), parts[-1])[0]
 
 
 class ClassifyTest(unittest.TestCase):
@@ -54,6 +54,30 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(path):
                 self.assertEqual(c.LEVELS[level_of(path)], c.LEVELS[want])
 
+    def test_mac_levels(self):
+        cases = {
+            "/System/Library/x.tmp": c.SYSTEM,
+            "/private/var/db/data.db": c.SYSTEM,
+            "/private/tmp/demo": c.TEMP,
+            "/Applications/App.app/Contents/node_modules/a.js": c.APP,
+            "/Library/Application Support/Editor/prefs.json": c.APP,
+            "/Users/eva/Applications/Test.app/Contents/main": c.APP,
+            "/Users/eva/Library/Mail/Inbox/letter.eml": c.PERSONAL,
+            "/Users/eva/Library/Mobile Documents/iCloud/a.pages": c.PERSONAL,
+            "/Users/eva/Library/CloudStorage/Cloud/a.tmp": c.PERSONAL,
+            "/Users/eva/Library/Caches/Browser/a": c.TEMP,
+            "/Users/eva/Pictures/Album.photoslibrary/database/a.tmp": c.PERSONAL,
+            "/Users/eva/Documents/a.pages": c.PERSONAL,
+            "/Users/eva/Downloads/installer.pkg": c.REVIEW,
+            "/Users/eva/.Trash/old.txt": c.TEMP,
+            "/Users/eva/Projects/app/node_modules/x.js": c.TEMP,
+        }
+        for path, want in cases.items():
+            with self.subTest(path):
+                self.assertEqual(level_of(path, c.MAC_ROOT), want)
+        self.assertEqual(level_of("/.Trashes/501/a", c.MAC_VOLUME), c.TEMP)
+        self.assertEqual(level_of("/System/x.pages", c.MAC_VOLUME), c.PERSONAL)
+
 
 def wait(scan):
     end = time.monotonic() + 30
@@ -78,10 +102,16 @@ class ScanTest(unittest.TestCase):
         put("malá/x.zip", 40)
         (root / "prázdná").mkdir()
         os.link(root / "velká/film č. 1.mkv", root / "velká/hluboko/odkaz.mkv")
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "junction"), str(root / "velká")], check=True,
-                       capture_output=True)
+        if sys.platform == "win32":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "junction"), str(root / "velká")], check=True,
+                           capture_output=True)
+        else:
+            (root / "junction").symlink_to(root / "velká")
+            (root / "ven").symlink_to(root.parent)
+            (root / "cyklus").symlink_to(root)
+            (root / "soubor").symlink_to(root / "malá/x.zip")
         # mimo %TEMP%, kde by bylo vše postradatelné: klasifikaci začít jako v neznámé složce
-        with mock.patch.object(c, "state_for", lambda parts: c.State(c.OTHER, "none", c.UNKNOWN)):
+        with mock.patch.object(c, "state_for", return_value=c.State(c.OTHER, "none", c.UNKNOWN)):
             cls.scan = scanner.Scan(str(root))
         cls.scan.start()
         wait(cls.scan)
@@ -111,7 +141,8 @@ class ScanTest(unittest.TestCase):
         film = str(self.root / "velká" / "film č. 1.mkv")
         self.assertEqual(self.get("/api/links", path=film).get_json()["links"], 2)
         self.assertEqual(self.get("/api/links", path="C:\\Windows\\explorer.exe").status_code, 400)
-        items = self.get("/api/children", path=str(self.root / "VELKÁ")).get_json()["items"]
+        folder = "VELKÁ" if sys.platform == "win32" else "velká"
+        items = self.get("/api/children", path=str(self.root / folder)).get_json()["items"]
         self.assertEqual({i["name"] for i in items}, {"film č. 1.mkv", "hluboko"})
         items = self.get("/api/children", path=str(self.root), level="review").get_json()["items"]
         self.assertEqual([i["name"] for i in items], ["malá"])
@@ -127,7 +158,7 @@ class ScanTest(unittest.TestCase):
     def test_reveal(self):
         h = {"X-HddScan": "1"}
         with mock.patch.object(app_module.subprocess, "Popen") as popen:
-            for bad in ("C:\\Windows", str(self.root) + "\\..\\x", str(self.root) + "x", 'C:\\a" /b', "relativni"):
+            for bad in ("C:\\Windows", str(self.root / ".." / "x"), str(self.root) + "x", 'C:\\a" /b', "relativni"):
                 self.assertEqual(self.client.post("/api/reveal", json={"path": bad}, headers=h).status_code, 400, bad)
             self.assertEqual(self.client.post("/api/reveal", json={"path": str(self.root / "neni")},
                                               headers=h).status_code, 404)
@@ -135,6 +166,22 @@ class ScanTest(unittest.TestCase):
             ok = self.client.post("/api/reveal", json={"path": str(self.root / "malá")}, headers=h)
             self.assertEqual(ok.status_code, 200)
             popen.assert_called_once()
+            if sys.platform == "darwin":
+                popen.assert_called_once_with(["/usr/bin/open", "-R", str(self.root / "malá")])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    def test_mac_paths(self):
+        self.assertEqual(self.get("/api/children", path=str(self.root / "VELKÁ")).status_code, 404)
+        for path in (self.root / "ven", self.root / "ven" / "x", self.root / ".." / "x"):
+            self.assertEqual(self.get("/api/links", path=str(path)).status_code, 400)
+        info = self.get("/api/info").get_json()
+        self.assertEqual(info["platform"], "darwin")
+        self.assertEqual(info["drives"][0]["path"], "/")
+        self.assertGreater(info["drives"][0]["total"], 0)
+        self.assertEqual(scanner.split_path("/"), ("/", []))
+        with mock.patch("os.path.ismount", side_effect=lambda path: path == "/Volumes/Můj disk"):
+            self.assertEqual(scanner.split_path("/Volumes/Můj disk/Foto"), ("/Volumes/Můj disk", ["Foto"]))
+            self.assertTrue(scanner.Scan("/Volumes/Můj disk").whole_drive)
 
     def test_guard(self):
         self.assertEqual(self.client.post("/api/scan", json={"path": "C:\\"}).status_code, 403)
@@ -166,10 +213,45 @@ class ScanTest(unittest.TestCase):
             s.status = "cancelled"
             self.assertEqual(self.get("/api/children", path=str(self.root)).status_code, 409)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows API")
     def test_scandir_fallback(self):
         path = str(self.root / "velká")
-        key = sorted((e.name, e.is_dir, e.is_link, e.size) for e in winfs.list_dir(path) if not e.is_dir)
-        self.assertEqual(key, sorted((e.name, e.is_dir, e.is_link, e.size) for e in winfs._scandir(path) if not e.is_dir))
+        key = sorted((e.name, e.is_dir, e.is_link, e.size) for e in fs.list_dir(path) if not e.is_dir)
+        self.assertEqual(key, sorted((e.name, e.is_dir, e.is_link, e.size) for e in fs._scandir(path) if not e.is_dir))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    def test_sparse_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'disk "test" \\ 1'
+            with path.open("wb") as file:
+                file.seek(10 * 1024 * 1024)
+                file.write(b"x")
+            scan = wait(scanner.Scan(tmp).start())
+            st = path.stat()
+            self.assertEqual(scan.bytes, st.st_blocks * 512)
+            self.assertEqual(scan.top_files()[0]["logical"], st.st_size)
+            self.assertEqual(scan.children(scan.path)["items"][0]["path"], str(path.resolve()))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    def test_replaced_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "složka"
+            folder.mkdir()
+            scan = wait(scanner.Scan(str(root)).start())
+            folder.rmdir()
+            folder.symlink_to(root.parent)
+            listing = scan.children(str(folder))
+            self.assertTrue(listing["error"])
+            self.assertEqual(listing["items"], [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS")
+    def test_mount_boundaries(self):
+        entries = [mock.Mock() for _ in range(3)]
+        for entry, name, device in zip(entries, ("Volumes", "Library", "Mount"), (1, 1, 2)):
+            entry.name = name
+            entry.stat.return_value = mock.Mock(st_dev=device, st_mode=0o40755, st_blocks=0)
+        self.assertEqual([e.name for e in fs._read_entries(entries, 1, True)], ["Library"])
 
 
 class CleanupTest(unittest.TestCase):
@@ -179,7 +261,7 @@ class CleanupTest(unittest.TestCase):
             for rel in ("p/node_modules/x/node_modules/a.js", "p/main.py"):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_bytes(os.urandom(20000))
-            with mock.patch.object(c, "state_for", lambda parts: c.State(c.OTHER, "none", c.UNKNOWN)):
+            with mock.patch.object(c, "state_for", return_value=c.State(c.OTHER, "none", c.UNKNOWN)):
                 s = scanner.Scan(str(root))
             s.run()
             self.assertEqual([i["path"] for i in s.cleanup()], [str(root / "p" / "node_modules")])
