@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; object-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'">
+  <title>HDD Scan</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">HDD Scan</div>
+    <div class="nav-section">Disky</div>
+    <div id="drives"></div>
+    <button id="chooseBtn" class="btn wide" hidden>Vybrat složku…</button>
+    <div id="legendBox" hidden>
+      <div class="nav-section">Důležitost</div>
+      <div id="legend"></div>
+      <p class="hint">Kliknutím zobrazíte jen danou skupinu.</p>
+    </div>
+    <div class="spacer"></div>
+    <div id="version" class="hint"></div>
+  </aside>
+
+  <main id="main">
+    <section id="welcome" class="center">
+      <h1>Co zabírá místo na disku?</h1>
+      <p>Vyberte vlevo disk. Aplikace ho projde a ukáže složky a soubory od největších, barevně podle důležitosti.</p>
+      <p class="muted">Disk se jen čte. Aplikace nic nemaže ani nemění.</p>
+    </section>
+
+    <section id="progress" class="center" hidden aria-live="polite">
+      <h1 id="progTitle"></h1>
+      <div id="progBar" class="prog"><div></div></div>
+      <p id="progStats"></p>
+      <p id="progCurrent" class="muted ellipsis"></p>
+      <button id="cancelBtn" class="btn">Zrušit</button>
+    </section>
+
+    <section id="result" hidden>
+      <header id="summary"></header>
+      <nav class="tabs" role="tablist">
+        <button role="tab" data-tab="map">Mapa disku</button>
+        <button role="tab" data-tab="cleanup">Co lze uvolnit</button>
+        <button role="tab" data-tab="top">Největší soubory</button>
+      </nav>
+      <div id="crumbs"></div>
+      <p id="tabNote" class="note"></p>
+      <div id="map"></div>
+      <div id="head" class="row head" aria-hidden="true">
+        <span class="name">Název</span><span class="barcell">Podíl</span><span class="pct"></span>
+        <span class="size">Velikost</span><span class="date">Změněno</span>
+      </div>
+      <div id="rows" role="list"></div>
+    </section>
+  </main>
+
+  <aside id="detail" hidden></aside>
+</div>
+<div id="tip" hidden></div>
+<div id="toast" role="status"></div>
+<script src="app.js"></script>
+</body>
+</html>
